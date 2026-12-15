@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>BTC Backtest</title>
+<style>body{margin:0;padding:16px;background:#0f1115;color:#eef0f3;font:16px/1.45 system-ui,sans-serif}main{max-width:440px;margin:auto}
+button{width:100%;font-size:18px;padding:14px;border:0;border-radius:10px;background:#3ddc97;color:#08130d;font-weight:700}
+.card{background:#191c23;border-radius:12px;padding:14px;margin-top:12px}.small{font-size:13px;color:#9aa3b2}</style></head>
+<body><main>
+<h1 style="font-size:20px">BTC 15-Minute Backtest</h1>
+<button id="go">Run backtest (60 days)</button>
+<p class="small" id="status">Takes a few minutes. Keep this screen open.</p>
+<div id="out"></div>
+</main>
+<script>
+const $=id=>document.getElementById(id), DAYS=60, sleep=ms=>new Promise(r=>setTimeout(r,ms));
+async function load(){
+  const now=Math.floor(Date.now()/900000)*900, from=now-DAYS*86400, map=new Map();
+  for(let s=from;s<now;s+=18000){
+    const url="https://api.exchange.coinbase.com/products/BTC-USD/candles?granularity=60&start="+new Date(s*1000).toISOString()+"&end="+new Date(Math.min(s+17940,now)*1000).toISOString();
+    let rows;
+    for(let tries=0;!rows;tries++){
+      try{const r=await fetch(url);if(!r.ok)throw new Error(r.status);rows=await r.json();}
+      catch(e){if(tries>5)throw e;await sleep(1000*(tries+1));}
+    }
+    rows.forEach(c=>map.set(c[0],c));
+    $("status").textContent="Downloading prices: "+Math.round((s-from)/(now-from)*100)+"%";
+    await sleep(150);
+  }
+  return {map,from,now};
+}
+const avg=c=>(c[1]+c[2]+c[3]+c[4])/4;
+// one row per window and entry minute, using only prices known at entry
+function samples({map,from,now}){
+  const out=[];
+  for(let start=from+7200;start+900<=now;start+=900){
+    const open=map.get(start-60), last=map.get(start+840), prev=map.get(start-960);
+    if(!open||!last||!prev) continue;
+    const target=avg(open), over=avg(last)>=target;
+    for(let k=0;k<=13;k++){
+      const t=start+(k-1)*60, c=map.get(t), h=map.get(t-3600);
+      if(!c||!h) continue;
+      let sum=0,n=0;
+      for(let i=0;i<60;i++){const a=map.get(t-i*60),b=map.get(t-(i+1)*60);if(a&&b){sum+=Math.log(a[4]/b[4])**2;n++;}}
+      const vol=Math.sqrt(sum/n); if(!(n>30&&vol>0)) continue;
+      out.push({start,k,over,
+        dist:Math.log(c[4]/target)/(vol*Math.sqrt(14.33-k)),
+        lastWin:Math.log(target/avg(prev))/(vol*Math.sqrt(15)),
+        hour:Math.log(c[4]/h[4])/(vol*Math.sqrt(60))});
+    }
+  }
+  return out;
+}
+function score(rows,s){
+  let n=0,w=0;
+  for(const r of rows){
+    if(r.k!==s.k) continue;
+    const v=r[s.sig]*s.dir; if(Math.abs(v)<s.th) continue;
+    n++; if((v>0)===r.over) w++;
+  }
+  const p=n?w/n:0;
+  return {n,p,low:n?p-1.96*Math.sqrt(p*(1-p)/n):0};
+}
+function search(train,list){
+  let best=null;
+  for(const s of list){const r=score(train,s);if(r.n>=100&&(!best||r.low>best.r.low))best={s,r};}
+  return best;
+}
+const names={"dist1":"Bet the side Bitcoin is already on","dist-1":"Bet on a swing back to the target","lastWin1":"Follow the last window","lastWin-1":"Bet against the last window","hour1":"Follow the past hour","hour-1":"Bet against the past hour"};
+function card(title,best,test,open){
+  if(!best) return;
+  const t=score(test,best.s);
+  let verdict;
+  if(open) verdict=t.low>.55?"Promising: beat a coin flip by a clear margin on unseen days.":"No reliable edge. Don't bet this.";
+  else verdict="A high win rate here does NOT mean profit. Underdog pays less on the favored side.";
+  const need=t.p?"$"+(10/t.p).toFixed(2):"--";
+  $("out").insertAdjacentHTML("beforeend",'<div class="card"><b>'+title+'</b><p>'+names[best.s.sig+best.s.dir]+', at minute '+best.s.k+' (strength '+best.s.th+'+)</p><p style="font-size:26px;margin:6px 0">'+(t.p*100).toFixed(1)+'% wins</p><p class="small">'+t.n+' bets on unseen days (tuning days: '+(best.r.p*100).toFixed(1)+'%). Likely at least '+(t.low*100).toFixed(1)+'%.<br>To break even, a $10 bet must return '+need+' or more in total.</p><p>'+verdict+'</p></div>');
+}
+function run(data){
+  const rows=samples(data), split=data.from+(data.now-data.from)*2/3;
+  const train=rows.filter(r=>r.start<split), test=rows.filter(r=>r.start>=split);
+  const atOpen=[],during=[];
+  for(const th of [0,.25,.5,1,1.5,2]) for(const dir of [1,-1]){
+    for(const sig of ["lastWin","hour"]) atOpen.push({sig,dir,th,k:0});
+    for(let k=1;k<=13;k++) during.push({sig:"dist",dir,th,k});
+  }
+  $("out").innerHTML="";
+  card("Best at the start of a window",search(train,atOpen),test,true);
+  card("Best during a window",search(train,during),test,false);
+  $("status").textContent="Done. "+test.filter(r=>r.k===0).length+" unseen windows tested. Screenshot this and send it to me.";
+}
+$("go").onclick=async()=>{
+  $("go").disabled=true;
+  try{run(await load());}catch(e){$("status").textContent="Failed: "+e.message+". Check your connection and try again.";}
+  $("go").disabled=false;
+};
+</script></body></html>

@@ -1,0 +1,239 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="BTC 15m">
+<title>BTC 15-Minute Odds</title>
+<style>
+:root{color-scheme:dark}
+*{box-sizing:border-box}
+body{margin:0;background:#0f1115;color:#eef0f3;font:16px/1.4 system-ui,sans-serif;padding:16px}
+main{max-width:440px;margin:auto}
+h1{font-size:20px;margin:0 0 12px}
+.card{background:#191c23;border-radius:12px;padding:14px;margin-bottom:12px}
+.row{display:flex;gap:10px}.row>*{flex:1;min-width:0}
+label{display:block;font-size:13px;color:#9aa3b2;margin-bottom:4px}
+input{width:100%;background:#0f1115;border:1px solid #333947;border-radius:8px;color:inherit;font-size:17px;padding:10px;margin-bottom:10px}
+.big{font-size:30px;font-weight:700;font-variant-numeric:tabular-nums}
+.small{font-size:13px;color:#9aa3b2}
+.up{color:#3ddc97}.down{color:#ff6b6b}
+#verdict{text-align:center;font-size:24px;font-weight:700}
+</style>
+</head>
+<body>
+<main>
+<h1>BTC 15-Minute Practice</h1>
+
+<div class="card row">
+  <div><div class="small">BTC (Coinbase)</div><div class="big" id="price">--</div><div class="small" id="status">Connecting…</div></div>
+  <div><div class="small">Time left</div><div class="big" id="clock">--:--</div><div class="small" id="window"></div></div>
+</div>
+
+<div class="card">
+  <label><input type="checkbox" id="auto" style="width:auto;margin:0 6px 0 0">Auto-fill target from Kalshi (first check its target matches Underdog)</label>
+  <div class="small" id="kstatus" style="margin-bottom:10px"></div>
+  <label for="target">Target price (fills itself; correct it if Underdog differs)</label>
+  <input id="target" type="number" step="0.01" inputmode="decimal">
+</div>
+
+<div class="card row">
+  <div><div class="small">Model: Over</div><div class="big up" id="pup">--</div></div>
+  <div><div class="small">Model: Under</div><div class="big down" id="pdn">--</div></div>
+</div>
+
+<div class="card"><div id="verdict">Waiting for data</div><div class="small" id="why" style="text-align:center"></div></div>
+
+<div class="card" id="practice" style="display:none">
+  <label for="pay">Total back on a $10 bet, per Underdog ($)</label>
+  <input id="pay" type="number" step="0.01" inputmode="decimal">
+  <label for="fee">Fee charged on top ($). Blank = estimate</label>
+  <input id="fee" type="number" step="0.01" inputmode="decimal">
+  <button id="log" style="width:100%;padding:12px;font-size:17px;border:0;border-radius:8px;background:#3ddc97;color:#08130d;font-weight:700">Log practice bet</button>
+  <div class="small" id="logged"></div>
+</div>
+
+<div class="card">
+  <div class="small">Practice profit (pretend $10 bets)</div>
+  <div class="big" id="profit">$0.00</div>
+  <div class="small" id="pcount">No practice bets finished</div>
+</div>
+
+<div class="card">
+  <div class="small">Scorecard (graded on Coinbase prices)</div>
+  <div class="big" id="score">No results yet</div>
+  <div class="small" id="history"></div>
+</div>
+
+<p class="small">This estimates odds from distance to target, time left and the last hour's volatility. It does not know which way Bitcoin will move next, and sudden news moves will beat it. Only risk money you can afford to lose. Gambling help: 1-800-GAMBLER.</p>
+</main>
+
+<script>
+const $=id=>document.getElementById(id);
+const API="https://api.exchange.coinbase.com/products/BTC-USD";
+let price=null,priceAt=0,sigma=null,candlesAt=0,candles=[],windowEnd=0,typed=false;
+
+$("target").addEventListener("input",()=>{typed=$("target").value!=="";render();});
+
+async function get(url){
+  const r=await fetch(url,{cache:"no-store"});
+  if(!r.ok) throw new Error(r.status);
+  return r.json();
+}
+async function pollPrice(){
+  try{const t=await get(API+"/ticker");price=+t.price;priceAt=Date.now();}catch(e){}
+  render();
+}
+async function pollCandles(){
+  try{
+    // rows: [time, low, high, open, close, volume], newest first
+    candles=await get(API+"/candles?granularity=60");
+    const c=candles.slice(0,61);
+    let sum=0,n=0;
+    for(let i=0;i<c.length-1;i++){
+      const gap=c[i][0]-c[i+1][0];
+      const r=Math.log(c[i][4]/c[i+1][4]);
+      sum+=r*r;n+=gap;
+    }
+    if(n>0){sigma=Math.sqrt(sum/n);candlesAt=Date.now();} // per-second volatility
+    grade();
+  }catch(e){}
+}
+// standard normal CDF
+function cdf(x){
+  const t=1/(1+0.2316419*Math.abs(x));
+  const d=0.3989423*Math.exp(-x*x/2);
+  const p=d*t*(0.3193815+t*(-0.3565638+t*(1.781478+t*(-1.821256+t*1.330274))));
+  return x>0?1-p:p;
+}
+// Chance the average of the final 60s finishes above target (for secs > 60)
+function probUp(spot,target,vol,secs){
+  return cdf(Math.log(spot/target)/(vol*Math.sqrt(secs-40)));
+}
+function noCall(title,why){
+  practice(null);
+  $("pup").textContent=$("pdn").textContent="--";
+  $("verdict").textContent=title;$("verdict").className="";
+  $("why").textContent=why||"";
+}
+function render(){
+  const now=Date.now();
+  const end=(Math.floor(now/900000)+1)*900000;
+  if(end!==windowEnd){windowEnd=end;typed=false;$("target").value="";}
+  const secs=Math.floor((end-now)/1000);
+  $("clock").textContent=Math.floor(secs/60)+":"+String(secs%60).padStart(2,"0");
+  const fmt=ms=>new Date(ms).toLocaleTimeString([],{hour:"numeric",minute:"2-digit"});
+  $("window").textContent=fmt(end-900000)+" – "+fmt(end);
+
+  // Estimate the target from the minute before the window opened
+  if(!typed){
+    const m=candles.find(c=>c[0]===(end-900000)/1000-60);
+    $("target").value=m?((m[1]+m[2]+m[3]+m[4])/4).toFixed(2):"";
+  }
+  const fresh=price&&now-priceAt<10000&&now-candlesAt<90000;
+  $("price").textContent=price?"$"+price.toLocaleString(undefined,{maximumFractionDigits:0}):"--";
+  $("status").textContent=fresh?"Live":"No live data. Check connection.";
+
+  const target=+$("target").value;
+  if(!fresh||!sigma) return noCall("No call","Waiting for live data");
+  if(!target) return noCall("Enter target","Copy it from the Underdog market");
+  if(secs<=60) return noCall("Too late","Final minute is being averaged. Wait for the next window.");
+
+  const p=Math.min(.97,Math.max(.03,probUp(price,target,sigma,secs)));
+  $("pup").textContent=Math.round(p*100)+"%";
+  $("pdn").textContent=(100-Math.round(p*100))+"%";
+
+  // one call per window, locked the first time one side reaches 70%
+  let call=calls.find(c=>c.end===end);
+  if(!call&&Math.max(p,1-p)>=.7){
+    call={end,target,side:p>=.5?"OVER":"UNDER",conf:Math.round(Math.max(p,1-p)*100)};
+    calls.push(call);save();
+  }
+  if(!call) return show("DON'T BET","","No clear side yet. Keep watching.");
+  const now2=call.side==="OVER"?p:1-p;
+  if(now2<.5) return show("DON'T BET","","Its "+call.side+" call has flipped. Don't enter now.");
+  practice(call);
+  show("PRACTICE: "+call.side,call.side==="OVER"?"up":"down",
+    "Called at "+call.conf+"% confidence"+(typed?"":". Target is estimated."));
+}
+// contracts pay $1 each, so contracts = payout; fee estimate = exchange fee + commission
+function estFee(pay){const q=10/pay;return Math.round(pay*(.01+.07*q*(1-q))*100)/100;}
+let active=null,shown=0;
+function practice(call){
+  active=call;
+  $("practice").style.display=call?"block":"none";
+  if(!call) return;
+  if(shown!==call.end){shown=call.end;$("pay").value=$("fee").value="";}
+  $("log").disabled=$("pay").disabled=$("fee").disabled=!!call.pay;
+  $("logged").textContent=call.pay?"Logged: $10 to get $"+call.pay.toFixed(2)+" back, fee $"+call.fee.toFixed(2):"";
+}
+$("log").addEventListener("click",()=>{
+  const pay=+$("pay").value;
+  if(!active||active.pay||Date.now()>active.end-60000) return;
+  if(!(pay>10)){$("logged").textContent="Enter the total back, including your $10.";return;}
+  active.pay=pay;active.fee=$("fee").value===""?estFee(pay):Math.max(0,+$("fee").value);
+  save();practice(active);
+});
+function tally(){
+  const d=calls.filter(c=>c.pay&&c.won!==undefined);
+  const total=d.reduce((t,c)=>t+(c.won?c.pay-10:-10)-c.fee,0);
+  $("profit").textContent=(total<0?"-$":"+$")+Math.abs(total).toFixed(2);
+  $("profit").className="big "+(total<0?"down":"up");
+  $("pcount").textContent=d.length?d.length+" finished. Too few to trust under 100.":"No practice bets finished";
+}
+function show(title,cls,why){
+  if(!title.startsWith("PRACTICE")) practice(null);
+  $("verdict").textContent=title;$("verdict").className=cls;$("why").textContent=why;
+}
+let calls=[];
+try{calls=JSON.parse(localStorage.getItem("btcCalls"))||[];}catch(e){}
+function save(){try{localStorage.setItem("btcCalls",JSON.stringify(calls.slice(-500)));}catch(e){}}
+// grade finished calls with the last minute of their window
+function grade(){
+  for(const c of calls){
+    if(c.won!==undefined||Date.now()<c.end+5000) continue;
+    const m=candles.find(x=>x[0]===c.end/1000-60);
+    if(!m) continue;
+    const close=(m[1]+m[2]+m[3]+m[4])/4;
+    c.won=(close>=c.target)===(c.side==="OVER");save();
+  }
+  const done=calls.filter(c=>c.won!==undefined),w=done.filter(c=>c.won).length;
+  tally();
+  $("score").textContent=done.length?w+" won, "+(done.length-w)+" lost ("+Math.round(w/done.length*100)+"%)":"No results yet";
+  $("history").textContent=done.slice(-5).reverse().map(c=>new Date(c.end).toLocaleTimeString([],{hour:"numeric",minute:"2-digit"})+" "+c.side+(c.won?" ✅":" ❌")).join(" · ");
+}
+const KALSHI="https://api.elections.kalshi.com/trade-api/v2/markets?series_ticker=KXBTC15M&status=open";
+let filled=false;
+function clearAuto(){
+  if(!filled) return;
+  filled=false;typed=false;$("target").value="";
+}
+async function pollKalshi(){
+  if(!$("auto").checked){$("kstatus").textContent="";return;}
+  try{
+    const end=windowEnd;
+    const data=await get(KALSHI);
+    const m=data.markets.find(x=>Date.parse(x.close_time)===end);
+    if(!$("auto").checked||end!==windowEnd) return;
+    if(!m||!m.floor_strike) throw new Error("no market");
+    $("target").value=m.floor_strike;typed=true;filled=true;
+    $("kstatus").textContent="Target filled from Kalshi.";
+  }catch(e){
+    clearAuto();
+    $("kstatus").textContent="Kalshi auto-fill not available. Type the numbers in.";
+  }
+  render();
+}
+$("auto").addEventListener("change",()=>{if(!$("auto").checked){clearAuto();render();}pollKalshi();});
+setInterval(pollKalshi,3000);
+
+pollCandles().then(pollPrice);
+// iPhone pauses timers in the background, so refresh on return
+document.addEventListener("visibilitychange",()=>{if(!document.hidden)pollCandles().then(pollPrice);});
+setInterval(pollPrice,3000);
+setInterval(pollCandles,20000);
+setInterval(render,1000);
+</script>
+</body>
+</html>
